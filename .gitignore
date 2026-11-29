@@ -7,3 +7,4 @@ env/
 .env
 .DS_Store
 outputs/figures/*.png
+graph_guide.txt

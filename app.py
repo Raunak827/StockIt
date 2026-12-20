@@ -1,20 +1,17 @@
 """
-NEXUS Markets — Stock Risk & Portfolio Terminal
+StockIt — Stock Risk & Portfolio Terminal
 ===============================================
 A trading-terminal style Streamlit app built on the original risk-classification
 project. Market-style visuals (candlesticks, market carpet, sector heatmaps,
 breadth and momentum charts) sit alongside the original ML workflow:
 
 - Next-day risk classification (Logistic Regression, Random Forest, XGBoost, SVM)
-- Next-day volatility forecasting (Random Forest & XGBoost regressors)
+- Next-day volatility forecasting (persistence, Random Forest and XGBoost)
 - Performance across market volatility regimes
 - Portfolio optimization (Modern Portfolio Theory & Value at Risk)
 
-See graph_guide.txt for a plain-English description of every chart in the app.
 Educational use only — not investment advice.
 """
-
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -23,39 +20,18 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
-from sklearn.ensemble import (
-    GradientBoostingClassifier,
-    GradientBoostingRegressor,
-    RandomForestClassifier,
-    RandomForestRegressor,
-)
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (
-    accuracy_score,
-    confusion_matrix,
-    f1_score,
-    mean_absolute_error,
-    mean_squared_error,
-    precision_score,
-    recall_score,
-)
-from sklearn.preprocessing import StandardScaler
-from sklearn.svm import SVC
+from sklearn.metrics import accuracy_score, confusion_matrix
 
-# Use XGBoost if installed; otherwise fall back to Scikit-learn Gradient Boosting
-try:
-    from xgboost import XGBClassifier, XGBRegressor
-
-    HAS_XGBOOST = True
-except ImportError:
-    HAS_XGBOOST = False
-
+from market import CARPET_SCALE, build_market_carpet, fmt_cap, fmt_volume
+from portfolio import render_portfolio
+from stock_data import compute_rsi, load_stock_data
+from models import PERSISTENCE, build_feature_row, train_models
 
 # =============================================================================
 # 1. Page Setup & Project Constants
 # =============================================================================
 st.set_page_config(
-    page_title="NEXUS Markets — Risk Terminal",
+    page_title="StockIt — Risk Terminal",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -69,32 +45,6 @@ RISK_COLORS = {
 }
 UP_COLOR = "#26a269"
 DOWN_COLOR = "#ef4444"
-CARPET_SCALE = [
-    [0.0, "#b4232b"],
-    [0.25, "#7d2b30"],
-    [0.5, "#30363d"],
-    [0.75, "#1f7a54"],
-    [1.0, "#2ecc71"],
-]
-
-# Core features listed in the project specification (§26.4 & §26.5)
-FEATURE_NUM_COLS = [
-    "Open Price",
-    "High Price",
-    "Low Price",
-    "Close Price",
-    "Volume Traded",
-    "Daily_Return",
-    "SMA_10",
-    "Rolling_Volatility_10",
-    "Momentum_5",
-    "Market Cap",
-    "PE Ratio",
-]
-
-BASE_DIR = Path(__file__).resolve().parent
-RAW_DATA_PATH = BASE_DIR / "data" / "raw" / "stock_data_july_2025.csv"
-
 
 # =============================================================================
 # 2. Theme & Shared Chart Helpers
@@ -198,283 +148,8 @@ def show_chart(fig: go.Figure, height: int | None = None) -> None:
     )
 
 
-def fmt_cap(value: float) -> str:
-    """Compact market-cap formatter for hover labels."""
-    if value >= 1e12:
-        return f"${value / 1e12:.2f}T"
-    if value >= 1e9:
-        return f"${value / 1e9:.1f}B"
-    if value >= 1e6:
-        return f"${value / 1e6:.1f}M"
-    return f"${value:,.0f}"
-
-
-def fmt_volume(value: float) -> str:
-    if value >= 1e9:
-        return f"{value / 1e9:.2f}B"
-    if value >= 1e6:
-        return f"{value / 1e6:.1f}M"
-    if value >= 1e3:
-        return f"{value / 1e3:.1f}K"
-    return f"{value:,.0f}"
-
-
-def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
-    """Wilder's Relative Strength Index."""
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-    rs = gain / loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi.fillna(50.0)
-
-
 # =============================================================================
-# 3. Load Data & Compute Financial Indicators
-# =============================================================================
-@st.cache_data(show_spinner=False)
-def load_stock_data() -> pd.DataFrame:
-    """Load raw stock CSV, clean it, and compute returns, SMA, volatility, and momentum."""
-    if not RAW_DATA_PATH.exists():
-        raise FileNotFoundError(f"Dataset not found at {RAW_DATA_PATH}")
-
-    df = pd.read_csv(RAW_DATA_PATH)
-    df["Date"] = pd.to_datetime(df["Date"])
-    df = df.sort_values(by=["Ticker", "Date"]).drop_duplicates(subset=["Ticker", "Date"]).dropna()
-
-    # Calculate time-series indicators per stock
-    df["Daily_Return"] = df.groupby("Ticker")["Close Price"].pct_change()
-    df["SMA_10"] = df.groupby("Ticker")["Close Price"].transform(lambda x: x.rolling(10).mean())
-    df["Rolling_Volatility_10"] = df.groupby("Ticker")["Daily_Return"].transform(
-        lambda x: x.rolling(10).std() * np.sqrt(252)
-    )
-    df["Momentum_5"] = df.groupby("Ticker")["Close Price"].pct_change(periods=5)
-
-    # Remove initial rolling-window NaN rows
-    df = df.dropna().reset_index(drop=True)
-
-    # Display-friendly derived columns (never used as model features)
-    df["Daily_Return_Pct"] = df["Daily_Return"] * 100
-    df["Session_Change"] = df["Close Price"] - df["Open Price"]
-
-    # Assign risk labels using 33rd and 67th percentiles of volatility
-    low_q = df["Rolling_Volatility_10"].quantile(0.33)
-    high_q = df["Rolling_Volatility_10"].quantile(0.67)
-    df["Risk_Category"] = np.where(
-        df["Rolling_Volatility_10"] <= low_q,
-        "Low Risk",
-        np.where(df["Rolling_Volatility_10"] <= high_q, "Medium Risk", "High Risk"),
-    )
-    return df
-
-
-# =============================================================================
-# 4. Time-Based Train-Test Split & Model Training (No Data Leakage)
-# =============================================================================
-@st.cache_resource(show_spinner="Training ML models on chronological split...")
-def train_models(train_ratio: float = 0.70) -> dict:
-    """Split data chronologically (past -> train, recent -> test) and train all models."""
-    df_ts = load_stock_data().copy()
-
-    # Predict NEXT-DAY volatility so today's features never leak tomorrow's target
-    df_ts["Target_Volatility"] = df_ts.groupby("Ticker")["Rolling_Volatility_10"].shift(-1)
-    df_ts = df_ts.dropna(subset=["Target_Volatility"]).reset_index(drop=True)
-
-    # Chronological cutoff date
-    unique_dates = np.sort(df_ts["Date"].unique())
-    split_idx = min(max(int(len(unique_dates) * train_ratio), 1), len(unique_dates) - 1)
-    split_date = pd.Timestamp(unique_dates[split_idx])
-
-    train_df = df_ts[df_ts["Date"] < split_date].copy()
-    test_df = df_ts[df_ts["Date"] >= split_date].copy()
-
-    # Compute risk thresholds strictly on training data
-    low_thresh = train_df["Target_Volatility"].quantile(0.33)
-    high_thresh = train_df["Target_Volatility"].quantile(0.67)
-    risk_to_id = {"Low Risk": 0, "Medium Risk": 1, "High Risk": 2}
-
-    for subset in (train_df, test_df):
-        subset["Target_Risk_Label"] = np.where(
-            subset["Target_Volatility"] <= low_thresh,
-            "Low Risk",
-            np.where(subset["Target_Volatility"] <= high_thresh, "Medium Risk", "High Risk"),
-        )
-        subset["Target_Risk"] = subset["Target_Risk_Label"].map(risk_to_id)
-
-    # One-hot encode Sector and align test columns with training columns
-    train_enc = pd.get_dummies(train_df, columns=["Sector"], drop_first=True)
-    test_enc = pd.get_dummies(test_df, columns=["Sector"], drop_first=True).reindex(
-        columns=train_enc.columns, fill_value=0
-    )
-    sector_cols = [c for c in train_enc.columns if c.startswith("Sector_")]
-    feature_cols = FEATURE_NUM_COLS + sector_cols
-
-    # Scale numeric features using ONLY training statistics
-    scaler = StandardScaler()
-    X_train = train_enc[feature_cols].copy()
-    X_test = test_enc[feature_cols].copy()
-    X_train[FEATURE_NUM_COLS] = scaler.fit_transform(X_train[FEATURE_NUM_COLS])
-    X_test[FEATURE_NUM_COLS] = scaler.transform(X_test[FEATURE_NUM_COLS])
-
-    y_train_cls, y_test_cls = train_df["Target_Risk"].values, test_df["Target_Risk"].values
-    y_train_reg, y_test_reg = train_df["Target_Volatility"].values, test_df["Target_Volatility"].values
-
-    # Initialize XGBoost or Gradient Boosting fallback
-    xgb_cls = (
-        XGBClassifier(n_estimators=150, max_depth=5, learning_rate=0.05, random_state=42, eval_metric="mlogloss")
-        if HAS_XGBOOST
-        else GradientBoostingClassifier(n_estimators=150, max_depth=4, learning_rate=0.05, random_state=42)
-    )
-    xgb_reg = (
-        XGBRegressor(n_estimators=150, max_depth=5, learning_rate=0.05, random_state=42)
-        if HAS_XGBOOST
-        else GradientBoostingRegressor(n_estimators=150, max_depth=4, learning_rate=0.05, random_state=42)
-    )
-
-    # Train 4 Classification Models
-    classifiers = {
-        "Logistic Regression": LogisticRegression(max_iter=1000, random_state=42),
-        "Random Forest": RandomForestClassifier(n_estimators=200, max_depth=12, random_state=42, n_jobs=-1),
-        "XGBoost" if HAS_XGBOOST else "XGBoost (GB Fallback)": xgb_cls,
-        "SVM (RBF)": SVC(kernel="rbf", C=1.0, probability=True, random_state=42),
-    }
-
-    cls_metrics, cls_preds = [], {}
-    for name, model in classifiers.items():
-        model.fit(X_train, y_train_cls)
-        preds = model.predict(X_test)
-        cls_preds[name] = preds
-        cls_metrics.append(
-            {
-                "Model": name,
-                "Accuracy (%)": accuracy_score(y_test_cls, preds) * 100,
-                "Macro Precision (%)": precision_score(y_test_cls, preds, average="macro", zero_division=0) * 100,
-                "Macro Recall (%)": recall_score(y_test_cls, preds, average="macro", zero_division=0) * 100,
-                "Macro F1 (%)": f1_score(y_test_cls, preds, average="macro", zero_division=0) * 100,
-            }
-        )
-
-    cls_results_df = pd.DataFrame(cls_metrics).sort_values("Macro F1 (%)", ascending=False).reset_index(drop=True)
-
-    # Train 2 Regression Models
-    regressors = {
-        "Random Forest Regressor": RandomForestRegressor(
-            n_estimators=200, max_depth=12, random_state=42, n_jobs=-1
-        ),
-        "XGBoost Regressor" if HAS_XGBOOST else "XGBoost Regressor (GB Fallback)": xgb_reg,
-    }
-
-    reg_metrics, reg_preds = [], {}
-    for name, model in regressors.items():
-        model.fit(X_train, y_train_reg)
-        preds = model.predict(X_test)
-        reg_preds[name] = preds
-        reg_metrics.append(
-            {
-                "Model": name,
-                "MAE": mean_absolute_error(y_test_reg, preds),
-                "RMSE": float(np.sqrt(mean_squared_error(y_test_reg, preds))),
-            }
-        )
-
-    reg_results_df = pd.DataFrame(reg_metrics).sort_values("RMSE").reset_index(drop=True)
-
-    return {
-        "train_df": train_df,
-        "test_df": test_df,
-        "split_date": split_date,
-        "low_thresh": low_thresh,
-        "high_thresh": high_thresh,
-        "feature_cols": feature_cols,
-        "scaler": scaler,
-        "classifiers": classifiers,
-        "cls_results_df": cls_results_df,
-        "cls_preds": cls_preds,
-        "y_test_cls": y_test_cls,
-        "regressors": regressors,
-        "reg_results_df": reg_results_df,
-        "reg_preds": reg_preds,
-        "y_test_reg": y_test_reg,
-    }
-
-
-def build_feature_row(raw_row: pd.Series, feature_cols: list, scaler: StandardScaler) -> pd.DataFrame:
-    """Convert one stock observation into a scaled DataFrame row for prediction."""
-    row_dict = {col: 0.0 for col in feature_cols}
-    for col in FEATURE_NUM_COLS:
-        row_dict[col] = float(raw_row[col])
-    sector_col = f"Sector_{raw_row['Sector']}"
-    if sector_col in row_dict:
-        row_dict[sector_col] = 1.0
-    row_df = pd.DataFrame([row_dict], columns=feature_cols)
-    row_df[FEATURE_NUM_COLS] = scaler.transform(row_df[FEATURE_NUM_COLS])
-    return row_df
-
-
-# =============================================================================
-# 5. Market Carpet (Treemap) Builder
-# =============================================================================
-def build_market_carpet(snapshot: pd.DataFrame) -> go.Figure:
-    """Finviz-style market carpet: tile size = market cap, colour = daily move."""
-    carpet_df = snapshot.sort_values("Market Cap", ascending=False).copy()
-    sectors = sorted(carpet_df["Sector"].unique())
-    sector_caps = carpet_df.groupby("Sector")["Market Cap"].sum()
-    sector_counts = carpet_df.groupby("Sector").size()
-    sector_moves = carpet_df.groupby("Sector").apply(
-        lambda g: np.average(g["Daily_Return_Pct"], weights=g["Market Cap"]), include_groups=False
-    )
-
-    labels = ["MARKET"] + sectors + carpet_df["Ticker"].tolist()
-    parents = [""] + ["MARKET"] * len(sectors) + carpet_df["Sector"].tolist()
-    values = [float(carpet_df["Market Cap"].sum())] + [float(sector_caps[s]) for s in sectors] + carpet_df[
-        "Market Cap"
-    ].tolist()
-    colors = [0.0] + [float(sector_moves[s]) for s in sectors] + carpet_df["Daily_Return_Pct"].tolist()
-
-    hover = [
-        f"<b>WHOLE MARKET</b><br>Cap: {fmt_cap(values[0])}<br>Stocks: {len(carpet_df)}<br>Session: {carpet_df['Date'].iloc[0]:%d %b %Y}"
-    ]
-    hover += [
-        f"<b>{s}</b><br>Cap-weighted move: {sector_moves[s]:+.2f}%<br>Cap: {fmt_cap(sector_caps[s])}<br>Stocks: {sector_counts[s]}"
-        for s in sectors
-    ]
-    hover += [
-        f"<b>{row['Ticker']}</b> · {row['Sector']}<br>Move: {row['Daily_Return_Pct']:+.2f}%<br>"
-        f"Close: ${row['Close Price']:,.2f}<br>Cap: {fmt_cap(row['Market Cap'])}<br>Vol: {fmt_volume(row['Volume Traded'])}"
-        for _, row in carpet_df.iterrows()
-    ]
-
-    fig = go.Figure(
-        go.Treemap(
-            labels=labels,
-            parents=parents,
-            values=values,
-            text=labels,
-            textinfo="label",
-            customdata=hover,
-            hovertemplate="%{customdata}<extra></extra>",
-            marker=dict(
-                colors=colors,
-                colorscale=CARPET_SCALE,
-                cmin=-3,
-                cmid=0,
-                cmax=3,
-                showscale=True,
-                line=dict(width=1, color=SURFACE_COLOR),
-                colorbar=dict(title="% Move", thickness=12, len=0.8, x=1.01),
-            ),
-            branchvalues="total",
-            tiling=dict(packing="squarify", pad=3),
-            pathbar=dict(visible=True, thickness=24),
-            maxdepth=2,
-        )
-    )
-    fig.update_layout(title="Market Carpet — Tile Size = Market Cap, Colour = Daily Move")
-    return fig
-
-
-# =============================================================================
-# 6. Sidebar Filters, Header & Ticker Tape
+# 3. Sidebar Filters, Header & Ticker Tape
 # =============================================================================
 df = load_stock_data()
 
@@ -493,7 +168,7 @@ with st.sidebar:
 
     st.divider()
     train_ratio = st.slider("Chronological Train Split (%)", 60, 85, 70, 5) / 100.0
-    st.caption("Chart glossary: `graph_guide.txt` (kept out of git).")
+    st.caption("Training excludes targets on or after the test cutoff.")
 
 artifacts = train_models(train_ratio=train_ratio)
 
@@ -503,7 +178,7 @@ snapshot_all = df[df["Date"] == latest_session].copy()
 st.markdown(
     f"""
     <div class="masthead">
-        <div><span class="brand">NEXUS<span class="accent">MARKETS</span></span>
+        <div><span class="brand">STOCK<span class="accent">IT</span></span>
              <span class="tag">RISK TERMINAL</span></div>
         <div class="session"><span class="dot"></span>SIMULATED SESSION CLOSED ·
              {latest_session:%A, %d %b %Y} · {df['Ticker'].nunique()} LISTINGS · {df['Sector'].nunique()} SECTORS</div>
@@ -540,9 +215,9 @@ k3.metric(
     f"Macro F1: {best_cls['Macro F1 (%)']:.1f}%",
 )
 k4.metric(
-    f"Best Regressor ({best_reg['Model'].replace(' Regressor', '')})",
-    f"RMSE: {best_reg['RMSE']:.4f}",
-    f"MAE: {best_reg['MAE']:.4f}",
+    f"Lowest RMSE ({best_reg['Model'].replace(' Regressor', '')})",
+    f"{best_reg['RMSE']:.5f}",
+    f"MAE: {best_reg['MAE']:.5f}",
 )
 
 (
@@ -586,7 +261,7 @@ with tab_market:
     if snapshot.empty:
         st.warning("No stocks match the selected sectors.")
     else:
-        show_chart(build_market_carpet(snapshot), height=520)
+        show_chart(build_market_carpet(snapshot, SURFACE_COLOR), height=520)
 
     left, right = st.columns([1.3, 1])
     with left:
@@ -927,7 +602,7 @@ with tab_eda:
 # =============================================================================
 with tab_cls:
     st.info(
-        f"**Chronological Split:** Training on past data before `{artifacts['split_date'].date()}` "
+        f"**Chronological Split:** Training on targets before `{artifacts['split_date'].date()}` "
         f"({len(artifacts['train_df']):,} rows) and testing on recent data ({len(artifacts['test_df']):,} rows)."
     )
 
@@ -998,8 +673,8 @@ with tab_cls:
 # =============================================================================
 with tab_reg:
     reg_df = artifacts["reg_results_df"]
-    chosen_reg = st.selectbox("Select Regression Model", options=reg_df["Model"].tolist(), index=0)
-    reg_model = artifacts["regressors"][chosen_reg]
+    chosen_reg = st.selectbox("Select Forecast Method", options=reg_df["Model"].tolist(), index=0)
+    st.caption("Persistence uses today’s 10-day volatility as the next observation’s forecast.")
     reg_preds = artifacts["reg_preds"][chosen_reg]
     y_test_reg = artifacts["y_test_reg"]
 
@@ -1007,7 +682,7 @@ with tab_reg:
     with r_left:
         st.markdown('<div class="section-label">Forecast Scores</div>', unsafe_allow_html=True)
         st.dataframe(
-            reg_df.style.format({"MAE": "{:.4f}", "RMSE": "{:.4f}"}), width="stretch", hide_index=True
+            reg_df.style.format({"MAE": "{:.5f}", "RMSE": "{:.5f}"}), width="stretch", hide_index=True
         )
 
     with r_right:
@@ -1062,7 +737,10 @@ with tab_reg:
     X_sim = build_feature_row(sim_row, artifacts["feature_cols"], artifacts["scaler"])
     best_model = artifacts["classifiers"][best_cls["Model"]]
     pred_risk_id = int(best_model.predict(X_sim)[0])
-    pred_vol = float(reg_model.predict(X_sim)[0])
+    if chosen_reg == PERSISTENCE:
+        pred_vol = sim_vol
+    else:
+        pred_vol = float(artifacts["regressors"][chosen_reg].predict(X_sim)[0])
 
     p1, p2 = st.columns(2)
     p1.metric("Predicted Next-Day Risk Category", RISK_ORDER[pred_risk_id])
@@ -1087,123 +765,11 @@ with tab_reg:
 # TAB 6: Advanced Extension — Portfolio Optimization (MPT & VaR)
 # =============================================================================
 with tab_port:
-    st.subheader("Portfolio Risk Optimization (Modern Portfolio Theory & Value at Risk)")
-    default_port = filtered_df.groupby("Ticker")["Market Cap"].mean().nlargest(5).index.tolist()
-    port_tickers = st.multiselect("Select Portfolio Stocks (at least 2)", options=available_tickers, default=default_port)
-    investment = st.number_input("Portfolio Investment Amount ($)", min_value=1000, value=10000, step=1000)
-
-    if len(port_tickers) < 2:
-        st.warning("Please select at least 2 stocks to optimize a portfolio.")
-    else:
-        returns_matrix = df[df["Ticker"].isin(port_tickers)].pivot(
-            index="Date", columns="Ticker", values="Daily_Return"
-        ).dropna()
-        mean_annual = returns_matrix.mean() * 252
-        cov_annual = returns_matrix.cov() * 252
-
-        # Monte Carlo simulation of 3,000 portfolios
-        np.random.seed(42)
-        n_sims = 3000
-        sim_vol = np.zeros(n_sims)
-        sim_ret = np.zeros(n_sims)
-        sim_sharpe = np.zeros(n_sims)
-        all_weights = []
-
-        for i in range(n_sims):
-            w = np.random.random(len(port_tickers))
-            w /= np.sum(w)
-            all_weights.append(w)
-            r = float(np.sum(w * mean_annual))
-            v = float(np.sqrt(np.dot(w.T, np.dot(cov_annual, w))))
-            sim_ret[i] = r
-            sim_vol[i] = v
-            sim_sharpe[i] = r / v if v > 0 else 0.0
-
-        max_sharpe_idx = int(np.argmax(sim_sharpe))
-        min_vol_idx = int(np.argmin(sim_vol))
-        opt_weights = all_weights[max_sharpe_idx]
-
-        # Historical Value at Risk (VaR) for optimal portfolio
-        port_daily_ret = returns_matrix.values @ opt_weights
-        var_95_pct = float(-np.percentile(port_daily_ret, 5) * 100)
-        var_99_pct = float(-np.percentile(port_daily_ret, 1) * 100)
-
-        v1, v2, v3, v4 = st.columns(4)
-        v1.metric("Optimal Annual Return", f"{sim_ret[max_sharpe_idx] * 100:.2f}%")
-        v2.metric("Optimal Volatility (Risk)", f"{sim_vol[max_sharpe_idx] * 100:.2f}%")
-        v3.metric("1-Day 95% VaR", f"{var_95_pct:.2f}%", f"-${investment * var_95_pct / 100:,.2f}")
-        v4.metric("1-Day 99% VaR", f"{var_99_pct:.2f}%", f"-${investment * var_99_pct / 100:,.2f}")
-
-        col_ef, col_wt = st.columns([1.4, 1])
-        with col_ef:
-            st.markdown('<div class="section-label">Efficient Frontier</div>', unsafe_allow_html=True)
-            ef_df = pd.DataFrame(
-                {
-                    "Volatility (%)": sim_vol * 100,
-                    "Expected Return (%)": sim_ret * 100,
-                    "Sharpe Ratio": sim_sharpe,
-                }
-            )
-            fig_ef = px.scatter(
-                ef_df, x="Volatility (%)", y="Expected Return (%)", color="Sharpe Ratio",
-                color_continuous_scale="Viridis",
-            )
-            fig_ef.add_trace(
-                go.Scatter(
-                    x=[sim_vol[max_sharpe_idx] * 100], y=[sim_ret[max_sharpe_idx] * 100],
-                    mode="markers", name="Max Sharpe Portfolio",
-                    marker=dict(color="#f5a524", size=16, symbol="star"),
-                )
-            )
-            fig_ef.add_trace(
-                go.Scatter(
-                    x=[sim_vol[min_vol_idx] * 100], y=[sim_ret[min_vol_idx] * 100],
-                    mode="markers", name="Min Volatility Portfolio",
-                    marker=dict(color="#58a6ff", size=13, symbol="diamond"),
-                )
-            )
-            fig_ef.update_layout(title="Modern Portfolio Theory: Efficient Frontier", height=400)
-            show_chart(fig_ef)
-
-        with col_wt:
-            st.markdown('<div class="section-label">Optimal Allocation</div>', unsafe_allow_html=True)
-            weights_df = pd.DataFrame(
-                {
-                    "Stock": returns_matrix.columns,
-                    "Optimal Weight (%)": np.round(opt_weights * 100, 2),
-                    "Allocation ($)": np.round(opt_weights * investment, 2),
-                }
-            ).sort_values("Optimal Weight (%)", ascending=False)
-            fig_wt = px.pie(weights_df, names="Stock", values="Optimal Weight (%)", hole=0.45)
-            fig_wt.update_layout(title="Max-Sharpe Weights (Donut)", height=280)
-            show_chart(fig_wt)
-            st.dataframe(weights_df, width="stretch", hide_index=True)
-
-        st.markdown('<div class="section-label">Backtest · Optimal vs Equal Weight</div>', unsafe_allow_html=True)
-        equal_ret = returns_matrix.mean(axis=1)
-        optimal_ret = returns_matrix.values @ opt_weights
-        perf = pd.DataFrame(
-            {
-                "Date": returns_matrix.index,
-                "Max Sharpe": (1 + optimal_ret).cumprod(),
-                "Equal Weight": (1 + equal_ret).cumprod(),
-            }
-        )
-        fig_perf = go.Figure()
-        fig_perf.add_trace(
-            go.Scatter(x=perf["Date"], y=perf["Max Sharpe"], mode="lines", name="Max Sharpe",
-                       line=dict(color=UP_COLOR, width=2))
-        )
-        fig_perf.add_trace(
-            go.Scatter(x=perf["Date"], y=perf["Equal Weight"], mode="lines", name="Equal Weight",
-                       line=dict(color="#58a6ff", width=2, dash="dash"))
-        )
-        fig_perf.update_layout(title="Growth of $1 — In-Sample Backtest", height=340)
-        show_chart(fig_perf)
+    render_portfolio(filtered_df, show_chart, UP_COLOR)
 
 
 st.markdown(
-    '<div class="footnote">NEXUS Markets is a research/educational dashboard built on synthetic session data. '
-    'Nothing here is investment advice. Chart types are documented in <code>graph_guide.txt</code>.</div>',
+    '<div class="footnote">StockIt is a research/educational dashboard built on synthetic session data. '
+    'Nothing here is investment advice.</div>',
     unsafe_allow_html=True,
 )

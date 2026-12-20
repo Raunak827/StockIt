@@ -1,8 +1,9 @@
-matplotlib
-numpy
-pandas
-plotly
-scikit-learn
-seaborn
-streamlit
-xgboost
+matplotlib==3.11.2
+numpy==2.5.5
+pandas==3.1.2
+plotly==7.2.0
+scikit-learn==1.10.0
+seaborn==0.13.2
+streamlit==1.68.0
+xgboost-cpu==3.4.1; sys_platform == "linux" and platform_machine == "x86_64"
+xgboost==3.4.1; sys_platform != "linux" or platform_machine != "x86_64"

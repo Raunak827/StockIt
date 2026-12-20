@@ -1,5 +1,7 @@
 # StockIt – Stock Market Risk & Volatility Analysis
 
+[Open the live dashboard](https://stockit-risk.streamlit.app/)
+
 StockIt uses the latest 10 daily returns for each stock to estimate annualized volatility. It predicts the next observation’s volatility and risk category, then compares those predictions with what happened. The Streamlit dashboard also lets you inspect individual stocks and simulate portfolio allocations.
 
 ## Dashboard
